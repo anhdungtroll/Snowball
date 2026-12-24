@@ -76,10 +76,24 @@ function pile(x,r){
   const half=Math.max(3,Math.round(r*1.6/W)),mid=col(x),peak=Math.PI*r*r/(half*W);
   for(let k=-half;k<=half;k++){const i=mid+k;if(i>=0&&i<snow.length)snow[i]=Math.min(h*.9,snow[i]+peak*(1-Math.abs(k)/half))}
 }
+function burst(x,y,n,vx,color){
+  for(let i=0;i<n;i++)bits.push({x:x+(Math.random()-.5)*10,y,vx:(Math.random()-.5)*10+vx*.2,vy:-Math.random()*7,r:1.5+Math.random()*3.5,life:45+Math.random()*30,color});
+}
 function splat(b){
   balls.splice(balls.indexOf(b),1);
   pile(b.x,b.r);
-  for(let i=0;i<Math.min(60,b.r*2);i++)bits.push({x:b.x,y:b.y,vx:(Math.random()-.5)*10+b.vx*.2,vy:-Math.random()*7,r:2+Math.random()*3,life:40});
+  burst(b.x,b.y,Math.min(60,b.r*2),b.vx,styles[b.k||0][0]);
+}
+// An interrupted ball breaks apart, scattering its snow into several piles
+function explode(b){
+  const p=holder(b);if(p)p.held=null;
+  balls.splice(balls.indexOf(b),1);
+  const n=Math.min(6,3+Math.floor(b.r/30));
+  for(let i=0;i<n;i++){
+    const x=Math.max(0,Math.min(w,b.x+(i/(n-1)-.5)*b.r*5+(Math.random()-.5)*b.r));
+    pile(x,b.r/Math.sqrt(n));
+  }
+  burst(b.x,b.y,Math.min(120,25+b.r*2),b.vx,styles[b.k||0][0]);
 }
 function shape(p){
   const old=snow.slice();
@@ -94,6 +108,11 @@ function shape(p){
     }
   }
 }
+// Ball looks: light colour, shade colour, decoration
+const styles=[
+  ['#ffffff','#c3d3ec','fluffy'],['#eefcff','#7fb8e0','icy'],['#f4f1ea','#b9b2a6','pebbles'],
+  ['#ffffff','#c9d6e8','twigs'],['#fffdf2','#d9d0f0','sparkle'],['#ffeef4','#eda6c0','berry']
+];
 const keepX=(x,r)=>r*2>w?w/2:Math.max(r,Math.min(w-r,x));
 const holder=b=>players().find(p=>p.held===b);
 // Two balls that meet fast enough become one, keeping all their snow
@@ -122,16 +141,26 @@ function recover(p){
 }
 function move(b){
   if(!balls.includes(b))return;
-  const ox=b.x,p=holder(b);
+  const ox=b.x,oy=b.y,p=holder(b);
   if(p){b.vx=(keepX(p.px,b.r)-b.x)*.35;b.vy=(p.py-b.y)*.35}
   else{b.vy+=.5;b.vx*=b.thrown?.995:.97}
   const vx=b.vx,vy=b.vy;
   b.x+=b.vx;b.y+=b.vy;
   const kx=keepX(b.x,b.r);if(kx!==b.x){b.x=kx;b.vx=0}
   if(strike(b))return;
+  // Another player's cursor in the way stops a rolling ball
+  if(p&&b.r>=14&&Math.hypot(b.x-ox,b.y-oy)>1.5&&players().some(q=>q!==p&&!q.out&&!q.safe&&Math.hypot(b.x-q.px,b.y-q.py)<b.r+HIT)){explode(b);return}
   const mate=balls.find(o=>o!==b&&Math.hypot(b.x-o.x,b.y-o.y)<(b.r+o.r)*.95&&Math.hypot(b.vx-(o.vx||0),b.vy-(o.vy||0))>=MERGE);
-  if(mate){merge(b,mate);return}
+  if(mate){
+    // A throw from someone else breaks a ball that is being rolled
+    const rolled=[b,mate].find(q=>holder(q)),shot=rolled===b?mate:b;
+    if(rolled&&shot.thrown&&shot.from!==holder(rolled)){explode(rolled);splat(shot)}
+    else merge(b,mate);
+    return;
+  }
   const floor=restY(b);
+  // So does crashing into a steep wall of snow
+  if(p&&b.r>=14&&Math.abs(b.x-ox)>6&&oy-floor>24){explode(b);return}
   if(b.thrown&&!p&&b.y>=floor&&vy>4){splat(b);return}
   if(b.y>=floor){b.thrown=false;b.y=floor;b.vy=0;if(p)gather(b,Math.abs(b.x-ox))}
   if(!p)for(const o of balls){
@@ -149,16 +178,21 @@ function simulate(){
   // Falling snow adds up evenly over the whole field
   for(let n=levels[level][1]*.8;Math.random()<n;n--){
     const i=Math.floor(Math.random()*snow.length);
-    if(snow[i]<h*(.22+level*.1))snow[i]+=1.5;
+    // Spread each landing over neighbouring columns as a soft bump
+    for(let k=-4;k<=4;k++){const j=i+k;if(j>=0&&j<snow.length&&snow[j]<h*(.22+level*.1))snow[j]+=.3*(1+Math.cos(k*Math.PI/5))/2}
   }
   players().forEach(p=>{if(p.shaping)shape(p)});
   for(let i=0;i<snow.length-1;i++){
     const d=snow[i]-snow[i+1];
-    if(Math.abs(d)>6){const m=(d-Math.sign(d)*6)*.25;snow[i]-=m;snow[i+1]+=m}
+    const m=Math.abs(d)>6?(d-Math.sign(d)*6)*.25:Math.abs(d)<3?d*.04:0;
+    snow[i]-=m;snow[i+1]+=m;
   }
   players().forEach(recover);
   [...balls].forEach(move);
-  for(const p of bits){p.vy+=.4;p.x+=p.vx;p.y+=p.vy;p.life--}
+  for(const p of bits){
+    p.vy+=.4;p.x+=p.vx;p.y+=p.vy;p.life--;
+    if(p.y>=ground(p.x)&&p.vy>0){p.y=ground(p.x);p.vy=0;p.vx*=.7}
+  }
   bits=bits.filter(p=>p.life>0);
 }
 
@@ -174,7 +208,7 @@ function act(p,m){
   if(m.type==='down'){
     if(p.tool!=='roll'){p.shaping=true;return}
     let b=[...balls].reverse().find(b=>!holder(b)&&Math.hypot(b.x-p.px,b.y-p.py)<Math.max(b.r,20));
-    if(!b&&p.py>ground(p.px)-30){b={x:p.px,y:ground(p.px)-8,r:8,a:0,vx:0,vy:0};balls.push(b)}
+    if(!b&&p.py>ground(p.px)-30){b={x:p.px,y:ground(p.px)-8,r:8,a:0,vx:0,vy:0,k:Math.floor(Math.random()*styles.length),seed:Math.random()*99};balls.push(b)}
     if(b){b.thrown=false;p.held=b}
   }
   if(m.type==='up'){
@@ -269,7 +303,7 @@ document.getElementById('join').onclick=()=>join(prompt('Room code:'));
 
 const cursors=()=>players().map(p=>({x:p.px,y:p.py,color:p.color,shaping:p.shaping,hp:p.hp,out:p.out,safe:p.safe}));
 function broadcast(){
-  const s={w,h,level,snow:snow.map(v=>Math.round(v*10)/10),balls:balls.map(b=>({x:b.x,y:b.y,r:b.r,a:b.a})),bits,cursors:cursors()};
+  const s={w,h,level,snow:snow.map(v=>Math.round(v*10)/10),balls:balls.map(b=>({x:b.x,y:b.y,r:b.r,a:b.a,k:b.k,seed:b.seed})),bits,cursors:cursors()};
   // Skip guests whose connection is backed up
   for(const conn of guests.keys())if(conn.open&&!(conn.dataChannel&&conn.dataChannel.bufferedAmount>1e5))conn.send({...s,you:guests.get(conn).color});
 }
@@ -289,25 +323,57 @@ function drawPlayer(p,mine){
   g.fillStyle=p.hp>50?'#66d17a':p.hp>25?'#ffd54f':'#ff5c5c';g.fillRect(x-22,y-HIT-14,44*p.hp/100,7);
   if(mine){g.fillStyle='#fff';g.font='bold 13px system-ui';g.textAlign='center';g.fillText('YOU',x,y+HIT+16)}
 }
+function drawBall(b){
+  const[light,shade,kind]=styles[b.k||0],r=b.r,seed=b.seed||0;
+  const fill=g.createRadialGradient(b.x-r*.35,b.y-r*.4,r*.1,b.x,b.y,r);
+  fill.addColorStop(0,light);fill.addColorStop(.6,light);fill.addColorStop(1,shade);
+  if(kind==='fluffy'){
+    const n=14;
+    for(let i=0;i<n;i++){const q=b.a+i*6.283/n;circle(b.x+Math.cos(q)*r*.83,b.y+Math.sin(q)*r*.83,r*.17,shade)}
+    circle(b.x,b.y,r*.9,fill);
+  }else circle(b.x,b.y,r,fill);
+  // Decorations turn with the ball
+  for(let i=0;i<9;i++){
+    const q=b.a+seed+i*2.4,d=r*(.2+((seed*7+i*.37)%1)*.62),x=b.x+Math.cos(q)*d,y=b.y+Math.sin(q)*d;
+    if(kind==='pebbles')circle(x,y,r*(.035+i%3*.02),'#7d756b');
+    else if(kind==='twigs'&&i<4){
+      g.strokeStyle=i%2?'#7a5230':'#4f7a45';g.lineWidth=Math.max(1,r*.05);g.lineCap='round';
+      g.beginPath();g.moveTo(x,y);g.lineTo(x+Math.cos(q*3)*r*.22,y+Math.sin(q*3)*r*.22);g.stroke();
+    }else if(kind==='sparkle'){
+      const z=r*.09*(.5+.5*Math.sin(performance.now()/250+i*2));
+      g.fillStyle=i%2?'#a99cf0':'#f2c14e';g.fillRect(x-z,y-z/4,z*2,z/2);g.fillRect(x-z/4,y-z,z/2,z*2);
+    }else if(kind==='berry')circle(x,y,r*.05,'#d6588a');
+    else if(kind!=='twigs'&&i<5)circle(x,y,r*.07,shade+'88');
+  }
+  if(kind==='icy'){
+    g.strokeStyle='#ffffffcc';g.lineWidth=Math.max(1,r*.09);g.lineCap='round';
+    g.beginPath();g.arc(b.x,b.y,r*.72,3.6,4.5);g.stroke();
+  }
+}
+// Curve through the snow columns so the surface looks smooth
+function drawSnow(){
+  g.fillStyle='#eef4ff';g.beginPath();g.moveTo(0,h);g.lineTo(0,h-snow[0]);
+  for(let i=0;i<snow.length-1;i++)g.quadraticCurveTo(i*W+W/2,h-snow[i],(i+1)*W,h-(snow[i]+snow[i+1])/2);
+  g.lineTo(w,h-snow[snow.length-1]);g.lineTo(w,h);g.fill();
+}
 function loop(t){
   if(!hostConn){simulate();if(++frame%3===0&&guests.size)broadcast()}
   g.setTransform(1,0,0,1,0,0);g.clearRect(0,0,c.width,c.height);
   g.setTransform(view.s,0,0,view.s,view.x,view.y);
   g.fillStyle='#14233b';g.fillRect(0,0,w,h);
-  g.fillStyle='#eef4ff';g.beginPath();g.moveTo(0,h);
-  snow.forEach((s,i)=>g.lineTo(i*W,h-s));
-  g.lineTo(w,h-snow[snow.length-1]);g.lineTo(w,h);g.fill();
-  for(const b of balls){
-    circle(b.x,b.y,b.r,'#cbd9ee');circle(b.x-b.r*.08,b.y-b.r*.1,b.r*.9,'#fff');
-    for(let k=0;k<4;k++)circle(b.x+Math.cos(b.a+k*1.7)*b.r*.6,b.y+Math.sin(b.a+k*1.7)*b.r*.6,b.r*.08,'#d5e1f3');
-  }
+  drawSnow();
+  balls.forEach(drawBall);
   const list=hostConn?others:cursors(),mine=hostConn?myColor:me.color;
   list.forEach(p=>drawPlayer(p,p.color===mine));
-  for(const p of bits)circle(p.x,p.y,p.r,'#fff');
+  for(const p of bits){g.globalAlpha=Math.min(1,p.life/25);circle(p.x,p.y,p.r,p.color||'#fff')}
+  g.globalAlpha=1;
   for(const f of flakes){
-    f.y+=f.r*.5;f.x+=Math.sin(t/900+f.p)*.4;
-    if(f.y>=ground(f.x))Object.assign(f,flake(-5));
-    circle(f.x,f.y,f.r,'#ffffffcc');
+    if(!f.rest){
+      f.y+=f.r*.5;f.x+=Math.sin(t/900+f.p)*.4;
+      if(f.y>=ground(f.x))f.rest=40;
+    }else if(--f.rest===0){Object.assign(f,flake(-5),{rest:0});continue}
+    if(f.rest)f.y+=(ground(f.x)+f.r*(1-f.rest/40)-f.y)*.2;
+    g.globalAlpha=f.rest?f.rest/40:.85;circle(f.x,f.y,f.r,'#fff');g.globalAlpha=1;
   }
   const count=hostConn?others.length:guests.size+1;
   const self=list.find(p=>p.color===mine);
