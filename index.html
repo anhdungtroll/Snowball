@@ -17,7 +17,7 @@ button{pointer-events:auto;border:0;border-radius:8px;padding:8px 12px;margin:2p
 <body>
 <canvas id="c"></canvas>
 <div id="hud">
-  <div><button class="on" data-t="roll">Roll</button><button data-t="add">Add</button><button data-t="dig">Dig</button><button data-t="smooth">Smooth</button></div>
+  <div><button class="on" data-t="roll">Roll</button><button data-t="add">Add</button><button data-t="dig">Dig</button><button data-t="smooth">Smooth</button><button data-t="reinforce">Reinforce</button></div>
   <div><button id="host">Host game</button><button id="join">Join game</button><button id="more">Snow: Light</button><button id="reset">Restart</button></div>
   <div id="msg"></div>
   <div id="invite" hidden><button id="copy"></button><button id="share" hidden>Share…</button></div>
@@ -26,10 +26,10 @@ button{pointer-events:auto;border:0;border-radius:8px;padding:8px 12px;margin:2p
 <script>
 // The host runs the snow for everyone. Guests send their input and draw what the host sends back.
 const c=document.getElementById('c'),g=c.getContext('2d'),msg=document.getElementById('msg');
-const W=4,R=34,PREFIX='snowball-roll-';
-const levels=[['Light',1],['Heavy',3],['Blizzard',7]],tools=['roll','add','dig','smooth'];
+const BRUSH={add:20,dig:14,smooth:34,reinforce:18},PREFIX='snowball-roll-';
+const levels=[['Light',1],['Heavy',3],['Blizzard',7]],tools=['roll','add','dig','smooth','reinforce'];
 const colors=['#7cc4ff','#ff8a80','#ffd54f','#a5d6a7','#ce93d8','#ffab40','#80deea','#f48fb1'];
-let w=innerWidth,h=innerHeight,snow,balls,bits,flakes=[],level=0,view={s:1,x:0,y:0},frame=0;
+let w=innerWidth,h=innerHeight,balls,bits,flakes=[],level=0,view={s:1,x:0,y:0},frame=0;
 let peer=null,hostConn=null,status='';
 const guests=new Map();
 const HIT=28,MERGE=5;
@@ -42,8 +42,15 @@ function spawn(p){
 const me=player(colors[0]);
 const players=()=>[me,...[...guests.values()]];
 
+// Snow is a grid of small blocks, so it can have tunnels and overhangs
+const C=6,TOUGH=100,SET_TIME=120;
+let cols,rows,y0,solid,hp,prog,open,code,tops;
 function reset(){
-  snow=Array(Math.ceil(w/W)).fill(40);balls=[];bits=[];
+  cols=Math.ceil(w/C);rows=Math.ceil(h/C);y0=h-rows*C;
+  solid=new Uint8Array(cols*rows);hp=new Float32Array(cols*rows);prog=new Uint8Array(cols*rows);
+  open=new Uint8Array(cols*rows).fill(1);code=new Uint8Array(cols*rows);tops=new Array(cols).fill(h);
+  solid.fill(1,cols*(rows-7));
+  balls=[];bits=[];refresh();
   players().forEach(p=>{p.held=null;p.shaping=false;spawn(p)});
 }
 function fit(){
@@ -57,31 +64,107 @@ function setFlakes(){
   while(flakes.length<n)flakes.push(flake(Math.random()*h));
   flakes.length=n;
 }
-const col=x=>Math.max(0,Math.min(snow.length-1,Math.floor(x/W)));
-const ground=x=>h-snow[col(x)];
-const chord=(b,i)=>{const dx=i*W+W/2-b.x;return Math.sqrt(Math.max(0,b.r*b.r-dx*dx))};
-function restY(b){
-  let y=Infinity;
-  for(let i=col(b.x-b.r);i<=col(b.x+b.r);i++)y=Math.min(y,h-snow[i]-chord(b,i));
-  return y+Math.min(5,b.r*.15);
+const col=x=>Math.max(0,Math.min(cols-1,Math.floor(x/C)));
+const row=y=>Math.max(0,Math.min(rows-1,Math.floor((y-y0)/C)));
+const cx=i=>i*C+C/2,cy=j=>y0+j*C+C/2;
+const full=(i,j)=>i>=0&&i<cols&&j>=0&&j<rows&&solid[j*cols+i]===1;
+const clear=k=>{solid[k]=0;hp[k]=0;prog[k]=0};
+function topRow(i){let j=0;while(j<rows&&!solid[j*cols+i])j++;return j}
+const ground=x=>tops[col(x)];
+// What each block looks like: 0 empty, 1 snow, 2 hardening, 3 to 6 reinforced (cracked to whole)
+function refresh(){
+  for(let k=0;k<solid.length;k++)code[k]=!solid[k]?0:hp[k]>0?2+Math.ceil(hp[k]/TOUGH*4):prog[k]>20?2:1;
+  for(let i=0;i<cols;i++)tops[i]=y0+topRow(i)*C;
 }
-function gather(b,dist){
-  let area=0;
-  for(let i=col(b.x-b.r*.6);i<=col(b.x+b.r*.6);i++){
-    if(b.y+chord(b,i)-(h-snow[i])>-3){const t=Math.min(snow[i]-6,dist*.12);if(t>0){snow[i]-=t;area+=t*W}}
+// Spread from the starting blocks to every touching block of the same kind
+function flood(start,kind){
+  const seen=new Uint8Array(cols*rows),list=[];
+  const add=k=>{if(!seen[k]&&solid[k]===kind){seen[k]=1;list.push(k)}};
+  start.forEach(add);
+  for(let n=0;n<list.length;n++){
+    const k=list[n],i=k%cols;
+    if(i>0)add(k-1);if(i<cols-1)add(k+1);
+    if(k>=cols)add(k-cols);if(k<cols*(rows-1))add(k+cols);
   }
-  b.r=Math.sqrt(b.r*b.r+area/Math.PI);
+  return seen;
 }
-function pile(x,r){
-  const half=Math.max(3,Math.round(r*1.6/W)),mid=col(x),peak=Math.PI*r*r/(half*W);
-  for(let k=-half;k<=half;k++){const i=mid+k;if(i>=0&&i<snow.length)snow[i]=Math.min(h*.9,snow[i]+peak*(1-Math.abs(k)/half))}
+const bottomRow=()=>Array.from({length:cols},(_,i)=>cols*(rows-1)+i);
+// Small loose crumbs drop, while bigger shapes hold so tunnels keep their roofs.
+// Air cut off from the sky is a sealed pocket.
+function settle(){
+  const held=flood(bottomRow(),1),loose=[];
+  for(let k=0;k<cols*(rows-1);k++){
+    if(!solid[k]||held[k])continue;
+    const chunk=flood([k],1),cells=[];
+    chunk.forEach((v,n)=>{if(v){held[n]=1;cells.push(n)}});
+    if(cells.length<30)loose.push(...cells);
+  }
+  loose.sort((a,b)=>b-a).forEach(k=>{if(!solid[k+cols]){solid[k+cols]=1;hp[k+cols]=hp[k];prog[k+cols]=prog[k];clear(k)}});
+  open=flood(Array.from({length:cols},(_,i)=>i),0);
+}
+// Push a ball out of any blocks it overlaps and report what it touched
+function collide(b){
+  const hit={ground:false,wall:false,speed:0};
+  for(let n=0;n<10;n++){
+    if(full(col(b.x),row(b.y))){b.y-=C;hit.ground=true;continue}
+    let pen=.01,nx=0,ny=0;
+    for(let j=row(b.y-b.r);j<=row(b.y+b.r);j++)for(let i=col(b.x-b.r);i<=col(b.x+b.r);i++){
+      if(!solid[j*cols+i])continue;
+      const dx=b.x-Math.max(i*C,Math.min((i+1)*C,b.x)),dy=b.y-Math.max(y0+j*C,Math.min(y0+(j+1)*C,b.y)),d=Math.hypot(dx,dy);
+      if(d>0&&b.r-d>pen){pen=b.r-d;nx=dx/d;ny=dy/d}
+    }
+    if(!nx&&!ny)break;
+    b.x+=nx*pen;b.y+=ny*pen;
+    const into=b.vx*nx+b.vy*ny;
+    if(into<0){hit.speed=Math.max(hit.speed,-into);b.vx-=into*nx;b.vy-=into*ny}
+    if(ny<-.5)hit.ground=true;
+    if(Math.abs(nx)>.9)hit.wall=true;
+  }
+  return hit;
+}
+// A rolling ball lifts blocks from under itself and grows
+function gather(b,dist){
+  b.acc=(b.acc||0)+dist*(3+b.r*.08);
+  const from=col(b.x-b.r*.5),to=col(b.x+b.r*.5);
+  for(let n=0;b.acc>=C*C&&n<20;n++){
+    // Take from the highest of a few columns so the track stays smooth
+    let i=from;
+    for(let t=0;t<4;t++){const o=from+Math.floor(Math.random()*(to-from+1));if(!t||topRow(o)<topRow(i))i=o}
+    for(let j=row(b.y);j<=row(b.y+b.r+C*2)&&j<rows-1;j++){
+      const k=j*cols+i;
+      if(solid[k]){
+        if(!hp[k]){clear(k);b.r=Math.sqrt(b.r*b.r+C*C/Math.PI);b.acc-=C*C}
+        break;
+      }
+    }
+  }
+  b.acc=Math.min(b.acc,C*C*3);
+}
+// Drop a mound where a ball landed, including inside a tunnel
+function pile(x,y,r){
+  const half=Math.max(2,Math.round(r*1.6/C)),mid=col(x),total=Math.PI*r*r/(C*C);
+  for(let k=-half;k<=half;k++){
+    const i=mid+k;if(i<0||i>=cols)continue;
+    let n=Math.round(total*(half-Math.abs(k))/(half*half)),j=row(y);
+    if(full(i,j))while(j>0&&full(i,j))j--;else while(j<rows-1&&!full(i,j+1))j++;
+    for(;n>0&&j>=0&&!solid[j*cols+i];n--,j--)solid[j*cols+i]=1;
+  }
+}
+// Reinforced snow survives about 10 small hits, 5 medium ones or 1 big one
+function damage(x,y,r){
+  const power=r<22?9.5:r<45?19:95,reach=r+C*2;
+  for(let j=row(y-reach);j<=row(y+reach);j++)for(let i=col(x-reach);i<=col(x+reach);i++){
+    const k=j*cols+i;
+    if(hp[k]>0&&Math.hypot(cx(i)-x,cy(j)-y)<reach){hp[k]-=power;if(hp[k]<=0)clear(k)}
+  }
 }
 function burst(x,y,n,vx,color){
   for(let i=0;i<n;i++)bits.push({x:x+(Math.random()-.5)*10,y,vx:(Math.random()-.5)*10+vx*.2,vy:-Math.random()*7,r:1.5+Math.random()*3.5,life:45+Math.random()*30,color});
 }
 function splat(b){
   balls.splice(balls.indexOf(b),1);
-  pile(b.x,b.r);
+  damage(b.x,b.y,b.r);
+  pile(b.x,b.y,b.r);
   burst(b.x,b.y,Math.min(60,b.r*2),b.vx,styles[b.k||0][0]);
 }
 // An interrupted ball breaks apart, scattering its snow into several piles
@@ -91,21 +174,32 @@ function explode(b){
   const n=Math.min(6,3+Math.floor(b.r/30));
   for(let i=0;i<n;i++){
     const x=Math.max(0,Math.min(w,b.x+(i/(n-1)-.5)*b.r*5+(Math.random()-.5)*b.r));
-    pile(x,b.r/Math.sqrt(n));
+    pile(x,b.y,b.r/Math.sqrt(n));
   }
   burst(b.x,b.y,Math.min(120,25+b.r*2),b.vx,styles[b.k||0][0]);
 }
 function shape(p){
-  const old=snow.slice();
-  for(let i=col(p.px-R);i<=col(p.px+R);i++){
-    const dx=i*W+W/2-p.px;if(Math.abs(dx)>R)continue;
-    if(p.tool==='add')snow[i]=Math.min(h*.9,snow[i]+5*(1-Math.abs(dx)/R));
-    if(p.tool==='dig'){const t=h-(p.py+Math.sqrt(R*R-dx*dx));if(snow[i]>t)snow[i]=Math.max(6,t)}
-    if(p.tool==='smooth'){
-      let sum=0,n=0;
-      for(let k=Math.max(0,i-4);k<=Math.min(old.length-1,i+4);k++){sum+=old[k];n++}
-      snow[i]+=(sum/n-snow[i])*.4;
-    }
+  const R=BRUSH[p.tool],cells=[];
+  if(!R)return;
+  for(let j=row(p.py-R);j<=row(p.py+R);j++)for(let i=col(p.px-R);i<=col(p.px+R);i++){
+    const d=Math.hypot(cx(i)-p.px,cy(j)-p.py);
+    if(d<=R)cells.push({k:j*cols+i,i,j,d});
+  }
+  cells.sort((a,b)=>a.d-b.d);
+  if(p.tool==='dig'){
+    // One block per frame, nearest first
+    const c=cells.find(c=>solid[c.k]&&!hp[c.k]&&c.j<rows-1);if(c)clear(c.k);
+  }
+  if(p.tool==='add')cells.filter(c=>!solid[c.k]).slice(0,4).forEach(c=>solid[c.k]=1);
+  if(p.tool==='reinforce')cells.forEach(({k})=>{
+    if(!solid[k]||hp[k]>=TOUGH)return;
+    if(++prog[k]>=SET_TIME){hp[k]=TOUGH;prog[k]=0}
+  });
+  if(p.tool==='smooth')for(let n=0;n<3;n++){
+    const i=col(p.px+(Math.random()*2-1)*R),o=i+(Math.random()<.5?-1:1);
+    if(o<0||o>=cols)continue;
+    const a=topRow(i),b=topRow(o);
+    if(b-a>1&&!hp[a*cols+i]){clear(a*cols+i);solid[(b-1)*cols+o]=1}
   }
 }
 // Ball looks: light colour, shade colour, decoration
@@ -138,9 +232,9 @@ function strike(b){
 // Where a player can be hit: under the cursor, but always on screen and on top of the snow
 function body(p){
   const x=Math.max(HIT,Math.min(w-HIT,p.px));
-  let top=h;
-  for(let i=col(x-HIT);i<=col(x+HIT);i++)top=Math.min(top,h-snow[i]);
-  return{x,y:Math.max(HIT,Math.min(p.py,top-HIT))};
+  let y=Math.max(HIT,Math.min(h-C,p.py));
+  while(y>HIT&&!open[row(y)*cols+col(x)])y-=C;
+  return{x,y};
 }
 function recover(p){
   if(p.out){if(--p.out===0)spawn(p)}
@@ -149,11 +243,19 @@ function recover(p){
 function move(b){
   if(!balls.includes(b))return;
   const ox=b.x,oy=b.y,p=holder(b);
-  if(p){b.vx=(keepX(p.px,b.r)-b.x)*.35;b.vy=(p.py-b.y)*.35}
+  if(p){const cap=v=>Math.max(-22,Math.min(22,v));b.vx=cap((keepX(p.px,b.r)-b.x)*.35);b.vy=cap((p.py-b.y)*.35)}
   else{b.vy+=.5;b.vx*=b.thrown?.995:.97}
   const vx=b.vx,vy=b.vy;
-  b.x+=b.vx;b.y+=b.vy;
-  const kx=keepX(b.x,b.r);if(kx!==b.x){b.x=kx;b.vx=0}
+  // Move in short steps so fast balls can't skip through thin walls
+  const steps=Math.max(1,Math.ceil(Math.max(Math.abs(vx),Math.abs(vy))/5));
+  const hit={ground:false,wall:false,speed:0};
+  for(let n=0;n<steps;n++){
+    b.x+=b.vx/steps;b.y+=b.vy/steps;
+    const kx=keepX(b.x,b.r);if(kx!==b.x){b.x=kx;b.vx=0}
+    const t=collide(b);
+    hit.ground=hit.ground||t.ground;hit.wall=hit.wall||t.wall;hit.speed=Math.max(hit.speed,t.speed);
+    if(b.thrown&&!p&&t.speed>4)break;
+  }
   if(strike(b))return;
   // Another player's cursor in the way stops a rolling ball
   if(p&&b.r>=14&&Math.hypot(b.x-ox,b.y-oy)>1.5&&players().some(q=>q!==p&&!q.out&&!q.safe&&near(b,q))){explode(b);return}
@@ -165,11 +267,10 @@ function move(b){
     else merge(b,mate);
     return;
   }
-  const floor=restY(b);
   // So does crashing into a steep wall of snow
-  if(p&&b.r>=14&&Math.abs(b.x-ox)>6&&oy-floor>24){explode(b);return}
-  if(b.thrown&&!p&&b.y>=floor&&vy>4){splat(b);return}
-  if(b.y>=floor){b.thrown=false;b.y=floor;b.vy=0;if(p)gather(b,Math.abs(b.x-ox))}
+  if(p&&b.r>=14&&hit.wall&&Math.abs(vx)>9&&full(col(b.x+Math.sign(vx)*(b.r+4)),row(b.y))){explode(b);return}
+  if(b.thrown&&!p&&hit.speed>4){splat(b);return}
+  if(hit.ground){b.thrown=false;if(p)gather(b,Math.abs(b.x-ox))}
   if(!p)for(const o of balls){
     if(o===b||holder(o)||o.y<=b.y)continue;
     const dx=b.x-o.x,dy=b.y-o.y,d=Math.hypot(dx,dy)||1,min=(b.r+o.r)*.92;
@@ -181,24 +282,22 @@ function move(b){
   }
   b.a+=(b.x-ox)/b.r;
 }
+let fall=0;
 function simulate(){
-  // Falling snow adds up evenly over the whole field
-  for(let n=levels[level][1]*.8;Math.random()<n;n--){
-    const i=Math.floor(Math.random()*snow.length);
-    // Spread each landing over neighbouring columns as a soft bump
-    for(let k=-4;k<=4;k++){const j=i+k;if(j>=0&&j<snow.length&&snow[j]<h*(.22+level*.1))snow[j]+=.3*(1+Math.cos(k*Math.PI/5))/2}
+  for(fall+=levels[level][1]*.12;fall>=1;fall--){
+    let i=Math.floor(Math.random()*cols),j=topRow(i);
+    // Settle into the lowest spot nearby so the surface stays smooth
+    for(let o=Math.max(0,i-4);o<=Math.min(cols-1,i+4);o++){const t=topRow(o);if(t>j){i=o;j=t}}
+    if(j>0&&(rows-j)*C<h*(.22+level*.1))solid[(j-1)*cols+i]=1;
   }
   players().forEach(p=>{if(p.shaping)shape(p)});
-  for(let i=0;i<snow.length-1;i++){
-    const d=snow[i]-snow[i+1];
-    const m=Math.abs(d)>6?(d-Math.sign(d)*6)*.25:Math.abs(d)<3?d*.04:0;
-    snow[i]-=m;snow[i+1]+=m;
-  }
+  if(frame%3===0)settle();
+  refresh();
   players().forEach(recover);
   [...balls].forEach(move);
   for(const p of bits){
     p.vy+=.4;p.x+=p.vx;p.y+=p.vy;p.life--;
-    if(p.y>=ground(p.x)&&p.vy>0){p.y=ground(p.x);p.vy=0;p.vx*=.7}
+    if(p.vy>0&&full(col(p.x),row(p.y))){p.y=y0+row(p.y)*C;p.vy=0;p.vx*=.7}
   }
   bits=bits.filter(p=>p.life>0);
 }
@@ -215,7 +314,8 @@ function act(p,m){
   if(m.type==='down'){
     if(p.tool!=='roll'){p.shaping=true;return}
     let b=[...balls].reverse().find(b=>!holder(b)&&Math.hypot(b.x-p.px,b.y-p.py)<Math.max(b.r,20));
-    if(!b&&p.py>ground(p.px)-30){b={x:p.px,y:ground(p.px)-8,r:8,a:0,vx:0,vy:0,k:Math.floor(Math.random()*styles.length),seed:Math.random()*99};balls.push(b)}
+    let y=p.py;while(y>0&&full(col(p.px),row(y+6)))y-=C;
+    if(!b&&[0,8,16,24,30].some(d=>full(col(p.px),row(p.py+d)))){b={x:p.px,y,r:8,a:0,vx:0,vy:0,k:Math.floor(Math.random()*styles.length),seed:Math.random()*99};balls.push(b)}
     if(b){b.thrown=false;p.held=b}
   }
   if(m.type==='up'){
@@ -271,7 +371,8 @@ function online(){
 }
 function host(){
   if(!online())return;
-  const code=Math.random().toString(36).slice(2,7).toUpperCase();
+  const chars='ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  const code=Array.from({length:5},()=>chars[Math.floor(Math.random()*chars.length)]).join('');
   status='Creating room…';
   peer=new Peer(PREFIX+code);
   peer.on('open',()=>{status='Room code: '+code;showInvite(code)});
@@ -293,14 +394,15 @@ function join(code){
   peer=new Peer();
   peer.on('open',()=>{
     const conn=peer.connect(PREFIX+code,{reliable:true});
+    setTimeout(()=>{if(!conn.open&&status==='Joining room '+code+'…')status='Could not connect. Try putting both devices on the same Wi-Fi, then join again.'},15000);
     conn.on('open',()=>{hostConn=conn;status='Joined room '+code+'.';send({type:'tool',tool:me.tool})});
     conn.on('data',s=>{
-      if(s.w!==w||s.h!==h){w=s.w;h=s.h;fit()}
-      snow=s.snow;balls=s.balls;bits=s.bits;
+      if(s.w!==w||s.h!==h){w=s.w;h=s.h;reset();fit()}
+      unpack(s.grid);for(let i=0;i<cols;i++){let j=0;while(j<rows-1&&!code[j*cols+i])j++;tops[i]=y0+j*C}balls=s.balls;bits=s.bits;
       if(s.level!==level||!flakes.length){level=s.level;setFlakes()}
       others=s.cursors;myColor=s.you;
     });
-    conn.on('close',()=>{hostConn=null;others=[];players().forEach(spawn);status='The host left. You are now playing alone.'});
+    conn.on('close',()=>{hostConn=null;others=[];reset();status='The host left. You are now playing alone.'});
   });
   peer.on('error',e=>status='Could not join ('+e.type+'). Check the code.');
 }
@@ -308,9 +410,18 @@ let others=[],myColor=me.color;
 document.getElementById('host').onclick=host;
 document.getElementById('join').onclick=()=>join(prompt('Room code:'));
 
-const cursors=()=>players().map(p=>({...body(p),ax:p.px,ay:p.py,color:p.color,shaping:p.shaping,hp:p.hp,out:p.out,safe:p.safe}));
+const cursors=()=>players().map(p=>({...body(p),ax:p.px,ay:p.py,color:p.color,shaping:p.shaping,tool:p.tool,hp:p.hp,out:p.out,safe:p.safe}));
+function pack(a){
+  const out=[];
+  for(let k=0,n;k<a.length;k+=n){n=1;while(a[k+n]===a[k])n++;out.push(a[k],n)}
+  return out;
+}
+function unpack(list){
+  let k=0;
+  for(let n=0;n<list.length;n+=2){code.fill(list[n],k,k+list[n+1]);k+=list[n+1]}
+}
 function broadcast(){
-  const s={w,h,level,snow:snow.map(v=>Math.round(v*10)/10),balls:balls.map(b=>({x:b.x,y:b.y,r:b.r,a:b.a,k:b.k,seed:b.seed})),bits,cursors:cursors()};
+  const s={w,h,level,grid:pack(code),balls:balls.map(b=>({x:b.x,y:b.y,r:b.r,a:b.a,k:b.k,seed:b.seed})),bits,cursors:cursors()};
   // Skip guests whose connection is backed up
   for(const conn of guests.keys())if(conn.open&&!(conn.dataChannel&&conn.dataChannel.bufferedAmount>1e5))conn.send({...s,you:guests.get(conn).color});
 }
@@ -321,7 +432,7 @@ function drawPlayer(p,mine){
   if(p.out)return;
   const x=p.x,y=p.y;
   g.globalAlpha=p.safe%16>7?.4:1;
-  if(p.shaping){g.strokeStyle=p.color;g.lineWidth=1;g.beginPath();g.arc(p.ax,p.ay,R,0,7);g.stroke()}
+  if(p.shaping){g.strokeStyle=p.color;g.lineWidth=1;g.beginPath();g.arc(p.ax,p.ay,BRUSH[p.tool]||9,0,7);g.stroke()}
   g.strokeStyle='#0008';g.lineWidth=6;g.beginPath();g.arc(x,y,HIT,0,7);g.stroke();
   g.strokeStyle=p.color;g.lineWidth=3;g.stroke();
   circle(x,y,5,p.color);
@@ -359,11 +470,31 @@ function drawBall(b){
     g.beginPath();g.arc(b.x,b.y,r*.72,3.6,4.5);g.stroke();
   }
 }
-// Curve through the snow columns so the surface looks smooth
+// Trace the outline between block centres, which cuts off the square corners
+function drawLayer(test,color){
+  const at=(i,j)=>test(code[Math.max(0,Math.min(rows-1,j))*cols+Math.max(0,Math.min(cols-1,i))])?1:0;
+  g.fillStyle=color;g.beginPath();
+  for(let j=-1;j<rows;j++){
+    let run=null;const y=cy(j);
+    for(let i=-1;i<=cols;i++){
+      const a=i<cols?at(i,j):0,b=i<cols?at(i+1,j):0,c=i<cols?at(i+1,j+1):0,d=i<cols?at(i,j+1):0,all=a&&b&&c&&d;
+      if(all&&run===null)run=cx(i);
+      if(!all&&run!==null){g.rect(run,y,cx(i)-run,C+.3);run=null}
+      if(all||!(a||b||c||d))continue;
+      const x=cx(i),pts=[];
+      if(a)pts.push(x,y);if(a!==b)pts.push(x+C/2,y);
+      if(b)pts.push(x+C,y);if(b!==c)pts.push(x+C,y+C/2);
+      if(c)pts.push(x+C,y+C);if(c!==d)pts.push(x+C/2,y+C);
+      if(d)pts.push(x,y+C);if(d!==a)pts.push(x,y+C/2);
+      g.moveTo(pts[0],pts[1]);for(let n=2;n<pts.length;n+=2)g.lineTo(pts[n],pts[n+1]);g.closePath();
+    }
+  }
+  g.fill();
+}
 function drawSnow(){
-  g.fillStyle='#eef4ff';g.beginPath();g.moveTo(0,h);g.lineTo(0,h-snow[0]);
-  for(let i=0;i<snow.length-1;i++)g.quadraticCurveTo(i*W+W/2,h-snow[i],(i+1)*W,h-(snow[i]+snow[i+1])/2);
-  g.lineTo(w,h-snow[snow.length-1]);g.lineTo(w,h);g.fill();
+  drawLayer(v=>v>0,'#eef4ff');
+  // Reinforced blocks turn bluer, and fade again as they crack
+  ['#d3e6fb','#c4d3e3','#a9c8ea','#86b4e6','#5f9bdc'].forEach((color,n)=>{if(code.includes(n+2))drawLayer(v=>v===n+2,color)});
 }
 function loop(t){
   if(!hostConn){simulate();if(++frame%3===0&&guests.size)broadcast()}
