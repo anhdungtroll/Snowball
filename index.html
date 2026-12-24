@@ -6,7 +6,8 @@
 <title>Snowball Roll</title>
 <style>
 html,body{margin:0;height:100%;overflow:hidden;background:#0b1526;font-family:system-ui,sans-serif;color:#fff}
-canvas{display:block;touch-action:none;cursor:crosshair}
+canvas{display:block;touch-action:none;cursor:none}
+#copy,#share{background:#66d17a;font-size:16px}
 #hud{position:fixed;top:8px;left:12px;right:12px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;pointer-events:none}
 #msg{width:100%;text-shadow:0 1px 3px #000;user-select:text;pointer-events:auto}
 button{pointer-events:auto;border:0;border-radius:8px;padding:8px 12px;margin:2px;font-weight:600;cursor:pointer}
@@ -19,6 +20,7 @@ button{pointer-events:auto;border:0;border-radius:8px;padding:8px 12px;margin:2p
   <div><button class="on" data-t="roll">Roll</button><button data-t="add">Add</button><button data-t="dig">Dig</button><button data-t="smooth">Smooth</button></div>
   <div><button id="host">Host game</button><button id="join">Join game</button><button id="more">Snow: Light</button><button id="reset">Restart</button></div>
   <div id="msg"></div>
+  <div id="invite" hidden><button id="copy"></button><button id="share" hidden>Share…</button></div>
 </div>
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
@@ -30,13 +32,15 @@ const colors=['#7cc4ff','#ff8a80','#ffd54f','#a5d6a7','#ce93d8','#ffab40','#80de
 let w=innerWidth,h=innerHeight,snow,balls,bits,flakes=[],level=0,view={s:1,x:0,y:0},frame=0;
 let peer=null,hostConn=null,status='';
 const guests=new Map();
-const player=color=>({color,tool:'roll',held:null,px:-99,py:-99,shaping:false});
+const HIT=14,MERGE=5;
+const player=color=>({color,tool:'roll',held:null,px:-99,py:-99,shaping:false,hp:100,out:0,safe:0});
+function spawn(p){p.hp=100;p.out=0;p.safe=90}
 const me=player(colors[0]);
 const players=()=>[me,...[...guests.values()]];
 
 function reset(){
   snow=Array(Math.ceil(w/W)).fill(40);balls=[];bits=[];
-  players().forEach(p=>{p.held=null;p.shaping=false});
+  players().forEach(p=>{p.held=null;p.shaping=false;spawn(p)});
 }
 function fit(){
   c.width=innerWidth;c.height=innerHeight;
@@ -88,6 +92,30 @@ function shape(p){
 }
 const keepX=(x,r)=>r*2>w?w/2:Math.max(r,Math.min(w-r,x));
 const holder=b=>players().find(p=>p.held===b);
+// Two balls that meet fast enough become one, keeping all their snow
+function merge(a,b){
+  const [big,small]=a.r>=b.r?[a,b]:[b,a],A=big.r*big.r,B=small.r*small.r;
+  big.vx=(big.vx*A+small.vx*B)/(A+B);big.vy=(big.vy*A+small.vy*B)/(A+B);
+  big.r=Math.sqrt(A+B);big.thrown=false;
+  const p=holder(small);
+  if(p)p.held=holder(big)?null:big;
+  balls.splice(balls.indexOf(small),1);
+}
+// A fast ball that touches another player hurts them
+function strike(b){
+  const speed=Math.hypot(b.vx,b.vy);
+  if(speed<6||holder(b))return false;
+  const p=players().find(p=>p!==b.from&&!p.out&&!p.safe&&
+    Math.hypot(b.x-p.px,b.y-p.py)<b.r+HIT);
+  if(!p)return false;
+  p.hp=Math.max(0,p.hp-Math.round(Math.min(60,5+b.r*speed*.05)));
+  if(!p.hp){p.out=180;p.held=null;p.shaping=false}
+  splat(b);return true;
+}
+function recover(p){
+  if(p.out){if(--p.out===0)spawn(p)}
+  else if(p.safe)p.safe--;
+}
 function move(b){
   if(!balls.includes(b))return;
   const ox=b.x,p=holder(b);
@@ -96,12 +124,11 @@ function move(b){
   const vx=b.vx,vy=b.vy;
   b.x+=b.vx;b.y+=b.vy;
   const kx=keepX(b.x,b.r);if(kx!==b.x){b.x=kx;b.vx=0}
+  if(strike(b))return;
+  const mate=balls.find(o=>o!==b&&Math.hypot(b.x-o.x,b.y-o.y)<(b.r+o.r)*.95&&Math.hypot(b.vx-(o.vx||0),b.vy-(o.vy||0))>=MERGE);
+  if(mate){merge(b,mate);return}
   const floor=restY(b);
-  if(b.thrown&&!p){
-    const hit=balls.find(o=>o!==b&&Math.hypot(b.x-o.x,b.y-o.y)<(b.r+o.r)*.9);
-    if(hit){hit.vx+=vx*.4*Math.min(1,b.r/hit.r);splat(b);return}
-    if(b.y>=floor&&vy>4){splat(b);return}
-  }
+  if(b.thrown&&!p&&b.y>=floor&&vy>4){splat(b);return}
   if(b.y>=floor){b.thrown=false;b.y=floor;b.vy=0;if(p)gather(b,Math.abs(b.x-ox))}
   if(!p)for(const o of balls){
     if(o===b||holder(o)||o.y<=b.y)continue;
@@ -125,6 +152,7 @@ function simulate(){
     const d=snow[i]-snow[i+1];
     if(Math.abs(d)>6){const m=(d-Math.sign(d)*6)*.25;snow[i]-=m;snow[i+1]+=m}
   }
+  players().forEach(recover);
   [...balls].forEach(move);
   for(const p of bits){p.vy+=.4;p.x+=p.vx;p.y+=p.vy;p.life--}
   bits=bits.filter(p=>p.life>0);
@@ -138,6 +166,7 @@ function act(p,m){
   if(m.type==='reset')reset();
   if(m.x===undefined)return;
   p.px=num(m.x,0,w);p.py=num(m.y,-h,h);
+  if(p.out)return;
   if(m.type==='down'){
     if(p.tool!=='roll'){p.shaping=true;return}
     let b=[...balls].reverse().find(b=>!holder(b)&&Math.hypot(b.x-p.px,b.y-p.py)<Math.max(b.r,20));
@@ -145,7 +174,7 @@ function act(p,m){
     if(b){b.thrown=false;p.held=b}
   }
   if(m.type==='up'){
-    if(p.held){p.held.vx=num(m.vx,-28,28);p.held.vy=num(m.vy,-28,28);p.held.thrown=Math.hypot(p.held.vx,p.held.vy)>9}
+    if(p.held){p.held.from=p;p.held.vx=num(m.vx,-28,28);p.held.vy=num(m.vy,-28,28);p.held.thrown=Math.hypot(p.held.vx,p.held.vy)>9}
     p.held=null;p.shaping=false;
   }
 }
@@ -173,11 +202,26 @@ document.querySelectorAll('[data-t]').forEach(btn=>btn.onclick=()=>{
 document.getElementById('more').onclick=()=>send({type:'level'});
 document.getElementById('reset').onclick=()=>send({type:'reset'});
 
+// Invite link (or just the room code when the page is opened as a local file)
+let invite='',copyLabel='';
+const box=document.getElementById('invite'),copyBtn=document.getElementById('copy'),shareBtn=document.getElementById('share');
+function showInvite(code){
+  const web=location.protocol.startsWith('http');
+  invite=code?(web?location.origin+location.pathname+'?room='+code:code):'';
+  copyLabel=web?'📋 Copy invite link':'📋 Copy room code';
+  copyBtn.textContent=copyLabel;box.hidden=!code;shareBtn.hidden=!(web&&navigator.share);
+}
+copyBtn.onclick=async()=>{
+  try{await navigator.clipboard.writeText(invite);copyBtn.textContent='✓ Copied!';setTimeout(()=>copyBtn.textContent=copyLabel,2000)}
+  catch{prompt('Copy this:',invite)}
+};
+shareBtn.onclick=()=>navigator.share({title:'Snowball Roll',url:invite}).catch(()=>{});
+
 // Networking
 function online(){
   if(typeof Peer==='undefined'){status='Could not load multiplayer. Check your internet connection.';return false}
   if(peer)peer.destroy();
-  guests.clear();hostConn=null;
+  guests.clear();hostConn=null;showInvite('');
   return true;
 }
 function host(){
@@ -185,20 +229,17 @@ function host(){
   const code=Math.random().toString(36).slice(2,7).toUpperCase();
   status='Creating room…';
   peer=new Peer(PREFIX+code);
-  peer.on('open',()=>{
-    const link=location.protocol.startsWith('http')?' Invite link: '+location.origin+location.pathname+'?room='+code:'';
-    status='Room code: '+code+'.'+link;
-  });
+  peer.on('open',()=>{status='Room code: '+code;showInvite(code)});
   peer.on('connection',conn=>{
     conn.on('open',()=>{
       if(guests.size>=colors.length-1){conn.close();return}
       const used=players().map(p=>p.color);
-      guests.set(conn,player(colors.find(x=>!used.includes(x))));
+      const p=player(colors.find(x=>!used.includes(x)));spawn(p);guests.set(conn,p);
     });
     conn.on('data',m=>{const p=guests.get(conn);if(p&&m)act(p,m)});
     conn.on('close',()=>guests.delete(conn));
   });
-  peer.on('error',e=>status='Connection problem ('+e.type+'). Try hosting again.');
+  peer.on('error',e=>{showInvite('');status='Connection problem ('+e.type+'). Try hosting again.'});
 }
 function join(code){
   code=(code||'').trim().toUpperCase();
@@ -212,24 +253,38 @@ function join(code){
       if(s.w!==w||s.h!==h){w=s.w;h=s.h;fit()}
       snow=s.snow;balls=s.balls;bits=s.bits;
       if(s.level!==level||!flakes.length){level=s.level;setFlakes()}
-      others=s.cursors;
+      others=s.cursors;myColor=s.you;
     });
-    conn.on('close',()=>{hostConn=null;others=[];status='The host left. You are now playing alone.'});
+    conn.on('close',()=>{hostConn=null;others=[];players().forEach(spawn);status='The host left. You are now playing alone.'});
   });
   peer.on('error',e=>status='Could not join ('+e.type+'). Check the code.');
 }
-let others=[];
+let others=[],myColor=me.color;
 document.getElementById('host').onclick=host;
 document.getElementById('join').onclick=()=>join(prompt('Room code:'));
 
-const cursors=()=>players().map(p=>({x:p.px,y:p.py,color:p.color,shaping:p.shaping}));
+const cursors=()=>players().map(p=>({x:p.px,y:p.py,color:p.color,shaping:p.shaping,hp:p.hp,out:p.out,safe:p.safe}));
 function broadcast(){
   const s={w,h,level,snow:snow.map(v=>Math.round(v*10)/10),balls:balls.map(b=>({x:b.x,y:b.y,r:b.r,a:b.a})),bits,cursors:cursors()};
   // Skip guests whose connection is backed up
-  for(const conn of guests.keys())if(conn.open&&!(conn.dataChannel&&conn.dataChannel.bufferedAmount>1e5))conn.send(s);
+  for(const conn of guests.keys())if(conn.open&&!(conn.dataChannel&&conn.dataChannel.bufferedAmount>1e5))conn.send({...s,you:guests.get(conn).color});
 }
 
 function circle(x,y,r,f){g.fillStyle=f;g.beginPath();g.arc(x,y,r,0,7);g.fill()}
+// Each player is their cursor: the ring is the hitbox, with health above it
+function drawPlayer(p,mine){
+  if(p.out)return;
+  const x=p.x,y=p.y;
+  g.globalAlpha=p.safe%16>7?.4:1;
+  if(p.shaping){g.strokeStyle=p.color;g.lineWidth=1;g.beginPath();g.arc(x,y,R,0,7);g.stroke()}
+  g.strokeStyle='#0008';g.lineWidth=6;g.beginPath();g.arc(x,y,HIT,0,7);g.stroke();
+  g.strokeStyle=p.color;g.lineWidth=3;g.stroke();
+  circle(x,y,3,p.color);
+  g.globalAlpha=1;
+  g.fillStyle='#0008';g.fillRect(x-22,y-HIT-14,44,7);
+  g.fillStyle=p.hp>50?'#66d17a':p.hp>25?'#ffd54f':'#ff5c5c';g.fillRect(x-22,y-HIT-14,44*p.hp/100,7);
+  if(mine){g.fillStyle='#fff';g.font='bold 13px system-ui';g.textAlign='center';g.fillText('YOU',x,y+HIT+16)}
+}
 function loop(t){
   if(!hostConn){simulate();if(++frame%3===0&&guests.size)broadcast()}
   g.setTransform(1,0,0,1,0,0);g.clearRect(0,0,c.width,c.height);
@@ -242,23 +297,22 @@ function loop(t){
     circle(b.x,b.y,b.r,'#cbd9ee');circle(b.x-b.r*.08,b.y-b.r*.1,b.r*.9,'#fff');
     for(let k=0;k<4;k++)circle(b.x+Math.cos(b.a+k*1.7)*b.r*.6,b.y+Math.sin(b.a+k*1.7)*b.r*.6,b.r*.08,'#d5e1f3');
   }
+  const list=hostConn?others:cursors(),mine=hostConn?myColor:me.color;
+  list.forEach(p=>drawPlayer(p,p.color===mine));
   for(const p of bits)circle(p.x,p.y,p.r,'#fff');
   for(const f of flakes){
     f.y+=f.r*.5;f.x+=Math.sin(t/900+f.p)*.4;
     if(f.y>=ground(f.x))Object.assign(f,flake(-5));
     circle(f.x,f.y,f.r,'#ffffffcc');
   }
-  const list=hostConn?others:cursors();
-  if(hostConn||guests.size)for(const p of list){
-    g.strokeStyle=p.color;g.lineWidth=3;g.beginPath();g.arc(p.x,p.y,p.shaping?R:9,0,7);g.stroke();
-  }
   const count=hostConn?others.length:guests.size+1;
-  msg.textContent=(status||'Roll a ball and flick to throw it.')+(count>1?' Players: '+count:'');
+  const self=list.find(p=>p.color===mine);
+  msg.textContent=(self&&self.out?'Knocked out! Back in a moment. ':'')+(status||'Your cursor is you, so dodge! Drag to roll and flick to throw.')+(count>1?' Players: '+count:'');
   document.getElementById('more').textContent='Snow: '+levels[level][0];
   requestAnimationFrame(loop);
 }
 onresize=fit;
-reset();fit();setFlakes();requestAnimationFrame(loop);
+fit();reset();setFlakes();requestAnimationFrame(loop);
 const room=new URLSearchParams(location.search).get('room');
 if(room)join(room);
 </script>
