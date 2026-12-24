@@ -34,7 +34,11 @@ let peer=null,hostConn=null,status='';
 const guests=new Map();
 const HIT=14,MERGE=5;
 const player=color=>({color,tool:'roll',held:null,px:-99,py:-99,shaping:false,hp:100,out:0,safe:0});
-function spawn(p){p.hp=100;p.out=0;p.safe=90}
+function spawn(p){
+  p.hp=100;p.out=0;p.safe=90;
+  // Show a player who hasn't moved yet in their own spot on the field
+  if(p.px<0){p.px=w*(colors.indexOf(p.color)+1)/(colors.length+1);p.py=h*.6}
+}
 const me=player(colors[0]);
 const players=()=>[me,...[...guests.values()]];
 
