@@ -32,7 +32,7 @@ const colors=['#7cc4ff','#ff8a80','#ffd54f','#a5d6a7','#ce93d8','#ffab40','#80de
 let w=innerWidth,h=innerHeight,snow,balls,bits,flakes=[],level=0,view={s:1,x:0,y:0},frame=0;
 let peer=null,hostConn=null,status='';
 const guests=new Map();
-const HIT=14,MERGE=5;
+const HIT=28,MERGE=5;
 const player=color=>({color,tool:'roll',held:null,px:-99,py:-99,shaping:false,hp:100,out:0,safe:0});
 function spawn(p){
   p.hp=100;p.out=0;p.safe=90;
@@ -124,16 +124,23 @@ function merge(a,b){
   if(p)p.held=holder(big)?null:big;
   balls.splice(balls.indexOf(small),1);
 }
+const near=(b,p)=>{const q=body(p);return Math.hypot(b.x-q.x,b.y-q.y)<b.r+HIT};
 // A fast ball that touches another player hurts them
 function strike(b){
   const speed=Math.hypot(b.vx,b.vy);
   if(speed<6||holder(b))return false;
-  const p=players().find(p=>p!==b.from&&!p.out&&!p.safe&&
-    Math.hypot(b.x-p.px,b.y-p.py)<b.r+HIT);
+  const p=players().find(p=>p!==b.from&&!p.out&&!p.safe&&near(b,p));
   if(!p)return false;
   p.hp=Math.max(0,p.hp-Math.round(Math.min(60,5+b.r*speed*.05)));
   if(!p.hp){p.out=180;p.held=null;p.shaping=false}
   splat(b);return true;
+}
+// Where a player can be hit: under the cursor, but always on screen and on top of the snow
+function body(p){
+  const x=Math.max(HIT,Math.min(w-HIT,p.px));
+  let top=h;
+  for(let i=col(x-HIT);i<=col(x+HIT);i++)top=Math.min(top,h-snow[i]);
+  return{x,y:Math.max(HIT,Math.min(p.py,top-HIT))};
 }
 function recover(p){
   if(p.out){if(--p.out===0)spawn(p)}
@@ -149,7 +156,7 @@ function move(b){
   const kx=keepX(b.x,b.r);if(kx!==b.x){b.x=kx;b.vx=0}
   if(strike(b))return;
   // Another player's cursor in the way stops a rolling ball
-  if(p&&b.r>=14&&Math.hypot(b.x-ox,b.y-oy)>1.5&&players().some(q=>q!==p&&!q.out&&!q.safe&&Math.hypot(b.x-q.px,b.y-q.py)<b.r+HIT)){explode(b);return}
+  if(p&&b.r>=14&&Math.hypot(b.x-ox,b.y-oy)>1.5&&players().some(q=>q!==p&&!q.out&&!q.safe&&near(b,q))){explode(b);return}
   const mate=balls.find(o=>o!==b&&Math.hypot(b.x-o.x,b.y-o.y)<(b.r+o.r)*.95&&Math.hypot(b.vx-(o.vx||0),b.vy-(o.vy||0))>=MERGE);
   if(mate){
     // A throw from someone else breaks a ball that is being rolled
@@ -301,7 +308,7 @@ let others=[],myColor=me.color;
 document.getElementById('host').onclick=host;
 document.getElementById('join').onclick=()=>join(prompt('Room code:'));
 
-const cursors=()=>players().map(p=>({x:p.px,y:p.py,color:p.color,shaping:p.shaping,hp:p.hp,out:p.out,safe:p.safe}));
+const cursors=()=>players().map(p=>({...body(p),ax:p.px,ay:p.py,color:p.color,shaping:p.shaping,hp:p.hp,out:p.out,safe:p.safe}));
 function broadcast(){
   const s={w,h,level,snow:snow.map(v=>Math.round(v*10)/10),balls:balls.map(b=>({x:b.x,y:b.y,r:b.r,a:b.a,k:b.k,seed:b.seed})),bits,cursors:cursors()};
   // Skip guests whose connection is backed up
@@ -314,10 +321,12 @@ function drawPlayer(p,mine){
   if(p.out)return;
   const x=p.x,y=p.y;
   g.globalAlpha=p.safe%16>7?.4:1;
-  if(p.shaping){g.strokeStyle=p.color;g.lineWidth=1;g.beginPath();g.arc(x,y,R,0,7);g.stroke()}
+  if(p.shaping){g.strokeStyle=p.color;g.lineWidth=1;g.beginPath();g.arc(p.ax,p.ay,R,0,7);g.stroke()}
   g.strokeStyle='#0008';g.lineWidth=6;g.beginPath();g.arc(x,y,HIT,0,7);g.stroke();
   g.strokeStyle=p.color;g.lineWidth=3;g.stroke();
-  circle(x,y,3,p.color);
+  circle(x,y,5,p.color);
+  // Show where you are pointing when the snow pushes your ring up
+  if(mine&&Math.hypot(p.ax-x,p.ay-y)>4)circle(p.ax,p.ay,4,'#1668b8');
   g.globalAlpha=1;
   g.fillStyle='#0008';g.fillRect(x-22,y-HIT-14,44,7);
   g.fillStyle=p.hp>50?'#66d17a':p.hp>25?'#ffd54f':'#ff5c5c';g.fillRect(x-22,y-HIT-14,44*p.hp/100,7);
